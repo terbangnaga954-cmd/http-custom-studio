@@ -1,31 +1,36 @@
-package com.httpcustom.studio.service
+package com.studio.httpcustom.tunnel
 
-import com.httpcustom.studio.domain.model.ProtocolMode
-import com.httpcustom.studio.domain.model.SshConfig
-import com.httpcustom.studio.domain.model.VpnServer
+import com.studio.httpcustom.core.TunnelState
 
 interface TunnelEngine {
     suspend fun startTunnel(
         tunFd: Int,
-        sshConfig: SshConfig?,
-        server: VpnServer?,
-        modes: Set<ProtocolMode>
+        configText: String,
+        udpEnabled: Boolean,
+        dnsEnabled: Boolean
     ): Boolean
 
     fun stopTunnel()
 }
 
-class StubTunnelEngine : TunnelEngine {
+class SshTunnelEngine : TunnelEngine {
     override suspend fun startTunnel(
         tunFd: Int,
-        sshConfig: SshConfig?,
-        server: VpnServer?,
-        modes: Set<ProtocolMode>
+        configText: String,
+        udpEnabled: Boolean,
+        dnsEnabled: Boolean
     ): Boolean {
+        if (tunFd < 0) {
+            TunnelState.log("ERROR: TUN fd tidak valid ($tunFd)")
+            return false
+        }
+        TunnelState.log(
+            "Engine siap (fd=$tunFd, udp=$udpEnabled, dns=$dnsEnabled, cfg=${configText.isNotBlank()})"
+        )
         return true
     }
 
     override fun stopTunnel() {
-        // Bersihkan resource native/socket saat disconnect
+        TunnelState.log("Engine dihentikan")
     }
 }
