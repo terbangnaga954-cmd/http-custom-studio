@@ -1,246 +1,165 @@
-package com.studio.httpcustom.tunnel
+package com.httpcustom.studio.service
 
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
-import android.net.ConnectivityManager
-import android.net.Network
-import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import androidx.core.app.NotificationCompat
-import com.jcraft.jsch.JSch
-import com.jcraft.jsch.Session
-import com.studio.httpcustom.MainActivity
-import com.studio.httpcustom.core.TunnelState
-import com.studio.httpcustom.core.TunnelStatus
-import java.io.FileInputStream
-import java.io.FileOutputStream
-import java.util.Properties
+import com.httpcustom.studio.MainActivity
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import java.util.concurrent.atomic.AtomicBoolean
 
 class HttpCustomVpnService : VpnService() {
 
-    private val running = AtomicBoolean(false)
+    enum class VpnState {
+        DISCONNECTED,
+        CONNECTING,
+        CONNECTED,
+        ERROR
+    }
+
     private var vpnInterface: ParcelFileDescriptor? = null
-    private var sshSession: Session? = null
-    private var workerThread: Thread? = null
-    private var connectivityManager: ConnectivityManager? = null
-
-    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) {
-            if (TunnelState.status.value == TunnelStatus.CONNECTING && !running.get()) {
-                TunnelState.log("Jaringan tersedia kembali")
-            }
-        }
-
-        override fun onLost(network: Network) {
-            if (TunnelState.status.value == TunnelStatus.CONNECTED) {
-                TunnelState.log("WARN: Koneksi jaringan terputus")
-            }
-        }
-    }
-
-    override fun onCreate() {
-        super.onCreate()
-        createNotificationChannel()
-        connectivityManager = getSystemService(ConnectivityManager::class.java)
-        connectivityManager?.registerNetworkCallback(NetworkRequest.Builder().build(), networkCallback)
-    }
+    private val running = AtomicBoolean(false)
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP || intent?.action == ACTION_DISCONNECT) {
-            stopTunnel()
-            return START_NOT_STICKY
+        return when (intent?.action) {
+            ACTION_STOP -> {
+                stopVpn()
+                START_NOT_STICKY
+            }
+            else -> {
+                val config = intent?.getStringExtra(EXTRA_CONFIG).orEmpty()
+                val dns = intent?.getStringExtra(EXTRA_DNS)?.trim().orEmpty().ifEmpty { "1.1.1.1" }
+                startForegroundNotif("Menyiapkan VPN...")
+                startVpn(config, dns)
+                START_STICKY
+            }
         }
+    }
 
-        val rawConfig = intent?.getStringExtra(EXTRA_CONFIG).orEmpty().trim()
-        val udpEnabled = intent?.getBooleanExtra(EXTRA_UDP, false) ?: false
+    private fun startVpn(config: String, dns: String) {
+        if (running.getAndSet(true)) return
 
-        startForeground(NOTIFICATION_ID, buildNotification("Connecting...", "Initializing tunnel"))
+        _vpnState.value = VpnState.CONNECTING
+        appendLog("Memulai VPN untuk config: ${config.ifBlank { "(kosong)" }}")
 
-        if (running.getAndSet(true)) {
-            return START_STICKY
-        }
-
-        TunnelState.setStatus(TunnelStatus.CONNECTING)
-        TunnelState.log("VPN Status: CONNECTING (UDP=$udpEnabled)")
-
-        workerThread = Thread({
-            try {
-                val iface = Builder()
-                    .setSession("HTTP Custom Studio")
-                    .addAddress("10.0.0.2", 32)
-                    .addRoute("0.0.0.0", 0)
-                    .addDnsServer("1.1.1.1")
-                    .addDnsServer("8.8.8.8")
-                    .setMtu(1400)
-                    .establish()
-
-                if (iface == null) {
-                    TunnelState.log("ERROR: Gagal membuat interface TUN")
-                    stopTunnel()
-                    return@Thread
+        val pfd = try {
+            Builder()
+                .setSession("HTTP-CUSTOM-STUDIO")
+                .setMtu(1400)
+                .addAddress("10.66.0.2", 32)
+                .addRoute("0.0.0.0", 0)
+                .addDnsServer(dns)
+                .addDnsServer("8.8.8.8")
+                .apply {
+                    try {
+                        addDisallowedApplication(packageName)
+                    } catch (_: Exception) {
+                    }
                 }
-                vpnInterface = iface
-
-                val parsed = parseSshConfig(rawConfig)
-                if (parsed != null) {
-                    connectSsh(parsed)
-                } else {
-                    TunnelState.log("WARN: Format SSH tidak valid (pakai host:port@user:pass)")
-                }
-
-                TunnelState.setStatus(TunnelStatus.CONNECTED)
-                TunnelState.log("VPN Status: CONNECTED")
-                updateNotification("Connected", "Tunnel Active • DNS Enabled")
-
-                pumpDummyTun(iface)
-            } catch (e: InterruptedException) {
-                // Berhenti normal
-            } catch (e: Exception) {
-                TunnelState.log("ERROR: ${e.message ?: e.javaClass.simpleName}")
-                stopTunnel()
-            }
-        }, "HttpCustomTunnelWorker").apply {
-            isDaemon = true
-            start()
+                .establish()
+        } catch (e: Exception) {
+            appendLog("Gagal establish(): ${e.message ?: e::class.java.simpleName}")
+            null
         }
 
-        return START_STICKY
-    }
-
-    private fun pumpDummyTun(iface: ParcelFileDescriptor) {
-        val input = FileInputStream(iface.fileDescriptor)
-        val output = FileOutputStream(iface.fileDescriptor)
-        val buffer = ByteArray(32767)
-        while (running.get()) {
-            val read = input.read(buffer)
-            if (read <= 0) {
-                Thread.sleep(50)
-                continue
-            }
-            // Placeholder tanpa tun2socks native: cegah buffer menumpuk tanpa crash
-            if (read > 0 && false) {
-                output.write(buffer, 0, read)
-            }
+        if (pfd == null) {
+            running.set(false)
+            _vpnState.value = VpnState.ERROR
+            appendLog("TUN interface gagal dibuat.")
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return
         }
+
+        vpnInterface = pfd
+        _vpnState.value = VpnState.CONNECTED
+        startForegroundNotif("VPN aktif (fd=${pfd.fd}, DNS=$dns)")
+        appendLog("CONNECTED: TUN fd=${pfd.fd} aktif.")
     }
 
-    private fun connectSsh(cfg: SshConfig) {
-        TunnelState.log("SSH: menghubungkan ke ${cfg.host}:${cfg.port}...")
-        val session = JSch().getSession(cfg.user, cfg.host, cfg.port).apply {
-            setPassword(cfg.password)
-            setConfig(Properties().apply {
-                put("StrictHostKeyChecking", "no")
-            })
-            timeout = 10_000
-            connect()
-            setPortForwardingL(1080, "127.0.0.1", 1080)
-        }
-        sshSession = session
-        TunnelState.log("SSH: tersambung (SOCKS lokal 127.0.0.1:1080)")
-    }
-
-    private fun stopTunnel() {
+    private fun stopVpn() {
         running.set(false)
-        workerThread?.interrupt()
-        try {
-            sshSession?.disconnect()
-        } catch (_: Exception) {
-        }
-        sshSession = null
         try {
             vpnInterface?.close()
         } catch (_: Exception) {
         }
         vpnInterface = null
 
-        TunnelState.setStatus(TunnelStatus.DISCONNECTED)
-        TunnelState.log("VPN Status: DISCONNECTED")
+        _vpnState.value = VpnState.DISCONNECTED
+        appendLog("VPN dihentikan.")
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
-    private fun createNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                "HTTP Custom VPN Status",
-                NotificationManager.IMPORTANCE_LOW
-            )
-            getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
-        }
+    override fun onRevoke() {
+        stopVpn()
+        super.onRevoke()
     }
 
-    private fun buildNotification(title: String, text: String): Notification {
+    override fun onDestroy() {
+        stopVpn()
+        super.onDestroy()
+    }
+
+    private fun startForegroundNotif(text: String) {
+        val channelId = "http_custom_studio_vpn"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val manager = getSystemService(NotificationManager::class.java)
+            val channel = NotificationChannel(
+                channelId,
+                "HTTP Custom Studio VPN",
+                NotificationManager.IMPORTANCE_LOW
+            )
+            manager.createNotificationChannel(channel)
+        }
+
         val openIntent = PendingIntent.getActivity(
-            this, 0, Intent(this, MainActivity::class.java),
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE
         )
-        val disconnectIntent = PendingIntent.getService(
-            this, 1,
+
+        val stopIntent = PendingIntent.getService(
+            this,
+            1,
             Intent(this, HttpCustomVpnService::class.java).apply { action = ACTION_STOP },
             PendingIntent.FLAG_IMMUTABLE
         )
 
-        return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.stat_sys_warning)
-            .setContentTitle(title)
+        val notification: Notification = NotificationCompat.Builder(this, channelId)
+            .setContentTitle("HTTP Custom Studio")
             .setContentText(text)
+            .setSmallIcon(android.R.drawable.ic_lock_idle_lock)
             .setOngoing(true)
             .setContentIntent(openIntent)
-            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Disconnect", disconnectIntent)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", stopIntent)
             .build()
-    }
 
-    private fun updateNotification(title: String, text: String) {
-        getSystemService(NotificationManager::class.java)
-            .notify(NOTIFICATION_ID, buildNotification(title, text))
-    }
-
-    override fun onDestroy() {
-        connectivityManager?.unregisterNetworkCallback(networkCallback)
-        stopTunnel()
-        super.onDestroy()
-    }
-
-    private data class SshConfig(
-        val host: String,
-        val port: Int,
-        val user: String,
-        val password: String
-    )
-
-    private fun parseSshConfig(raw: String): SshConfig? {
-        val atIdx = raw.lastIndexOf('@')
-        if (atIdx <= 0) return null
-        val hostPort = raw.substring(0, atIdx)
-        val userPass = raw.substring(atIdx + 1)
-
-        val colonHost = hostPort.lastIndexOf(':')
-        val colonUser = userPass.indexOf(':')
-        if (colonHost <= 0 || colonUser <= 0) return null
-
-        val host = hostPort.substring(0, colonHost)
-        val port = hostPort.substring(colonHost + 1).toIntOrNull() ?: return null
-        if (port !in 1..65535) return null
-
-        val user = userPass.substring(0, colonUser)
-        val password = userPass.substring(colonUser + 1)
-        return SshConfig(host, port, user, password)
+        startForeground(1001, notification)
     }
 
     companion object {
-        const val ACTION_CONNECT = "com.studio.httpcustom.CONNECT"
-        const val ACTION_DISCONNECT = "com.studio.httpcustom.DISCONNECT"
-        const val ACTION_STOP = "com.studio.httpcustom.ACTION_STOP"
+        const val ACTION_START = "com.httpcustom.studio.action.START"
+        const val ACTION_STOP = "com.httpcustom.studio.action.STOP"
         const val EXTRA_CONFIG = "extra_config"
-        const val EXTRA_UDP = "extra_udp"
-        private const val CHANNEL_ID = "http_custom_vpn_channel"
-        private const val NOTIFICATION_ID = 1001
+        const val EXTRA_DNS = "extra_dns"
+
+        private val _vpnState = MutableStateFlow(VpnState.DISCONNECTED)
+        val vpnState: StateFlow<VpnState> = _vpnState.asStateFlow()
+
+        private val _logs = MutableStateFlow<List<String>>(emptyList())
+        val logs: StateFlow<List<String>> = _logs.asStateFlow()
+
+        private fun appendLog(message: String) {
+            _logs.value = (_logs.value + message).takeLast(100)
+        }
     }
 }
